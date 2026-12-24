@@ -1,8 +1,8 @@
 # UnrealTray
 
-A Windows tray app that gives each of your Unreal Engine projects its own tray icon for quick access to various project-related actions.
+A lightweight Windows app that lets you add any of your Unreal Engine projects to the system tray, each with its own icon for quick access to common actions.
 
-<img src="docs/demo.gif" alt="Clicking a project's tray icon opens it in Unreal, with a yellow dot while it loads and a green one once it's open. Clicking again brings the editor to the front." width="800">
+<img src="docs/walkthrough.webp" alt="A project is added to the tray in Settings. Clicking its icon opens it in Unreal, with a yellow dot while it loads and a green one once it's open. Right-clicking the icon shows the menu." width="800">
 
 ## Features
 
@@ -39,11 +39,7 @@ Click the UnrealTray icon to open Settings, then move projects from **Available*
 
 Left-click a project's icon to launch it, or right-click for more options. While its editor is running, the icon has a colored dot:
 
-| Dot | Meaning |
-|---|---|
-| Yellow | Loading or closing |
-| Green | Open |
-| Red | Not responding |
+<img src="docs/states.png" alt="No dot: closed. Yellow: loading or closing. Green: open. Red: not responding." width="800">
 
 **End editor process** asks first, then closes that project's editor and the Unreal helper processes it started. An IDE you opened from Unreal keeps running.
 
