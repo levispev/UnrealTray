@@ -1,6 +1,6 @@
 # UnrealTray
 
-A Windows tray app that gives each of your Unreal Engine projects its own tray icon. Click an icon and the project opens in the right version of the editor.
+A Windows tray app that gives each of your Unreal Engine projects its own tray icon for quick access to various project-related actions.
 
 <img src="docs/settings.png" alt="The Settings window" width="468">
 
