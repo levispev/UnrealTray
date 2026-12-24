@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>UnrealTray</AssemblyName>
     <RootNamespace>UnrealTray</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>UnrealTray</Product>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
@@ -27,8 +27,9 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Assets\app.ico" LogicalName="UnrealTray.app.ico" />
-    <!-- Dev scripts, not part of the app. -->
-    <Compile Remove="tools\**" />
+    <!-- Dev scripts and tests, not part of the app. -->
+    <Compile Remove="tools\**;tests\**" />
+    <InternalsVisibleTo Include="UnrealTray.Tests" />
   </ItemGroup>
 
   <!--

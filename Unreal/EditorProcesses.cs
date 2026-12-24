@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 using UnrealTray.Util;
 
@@ -31,23 +32,26 @@ internal sealed record EditorProcess(int Pid, IReadOnlyList<string> Projects, Ed
 /// the .uproject path is always on it) and whether each is loading, open or hung. Also brings
 /// their windows to the front and ends them.
 /// </summary>
-internal static class EditorProcesses
+internal static partial class EditorProcesses
 {
-    private static readonly string[] EditorNames = { "UnrealEditor", "UE4Editor" };
+    // UnrealEditor.exe, or UnrealEditor-Win64-DebugGame.exe when the editor is started from an IDE in
+    // the DebugGame configuration. The -Cmd versions are the same program for command-line use.
+    [GeneratedRegex(@"^(UnrealEditor|UE4Editor)(-Win(64|Arm64)-(DebugGame|Debug))?(?<cmd>-Cmd)?\.exe$", RegexOptions.IgnoreCase)]
+    private static partial Regex EditorExe();
 
+    internal static bool IsEditorExe(string exe) => EditorExe().Match(exe) is { Success: true } m && !m.Groups["cmd"].Success;
+
+    /// <summary>
+    /// Every editor that's running. Leaves out the same exe running as something else: a standalone
+    /// game, a dedicated server or a commandlet such as a cook.
+    /// </summary>
     public static List<EditorProcess> Snapshot()
     {
         var found = new List<(int Pid, string CommandLine)>();
-        foreach (var name in EditorNames)
+        foreach (var (pid, _, exe) in ProcessList())
         {
-            foreach (var process in Process.GetProcessesByName(name))
-            {
-                using (process)
-                {
-                    if (ReadCommandLine(process.Id) is { } commandLine)
-                        found.Add((process.Id, commandLine));
-                }
-            }
+            if (IsEditorExe(exe) && ReadCommandLine(pid) is { } commandLine && IsEditorSession(commandLine))
+                found.Add((pid, commandLine));
         }
         if (found.Count == 0)
             return new List<EditorProcess>();
@@ -79,9 +83,9 @@ internal static class EditorProcesses
                && Marshal.GetLastPInvokeError() == ERROR_TIMEOUT;
     }
 
-    /// <summary>The editor process that has this project open, if any.</summary>
+    /// <summary>The editor process that has this project open, if any. One with its main window up wins over one still loading.</summary>
     public static EditorProcess? FindFor(IEnumerable<EditorProcess> snapshot, string uprojectPath) =>
-        FindAllFor(snapshot, uprojectPath).FirstOrDefault();
+        FindAllFor(snapshot, uprojectPath).OrderBy(p => p.MainWindow == IntPtr.Zero).FirstOrDefault();
 
     /// <summary>Every editor process that has this project open (normally one).</summary>
     public static List<EditorProcess> FindAllFor(IEnumerable<EditorProcess> snapshot, string uprojectPath)
@@ -91,15 +95,23 @@ internal static class EditorProcesses
             p.Projects.Any(project => string.Equals(project, wanted, StringComparison.OrdinalIgnoreCase))).ToList();
     }
 
+    /// <summary>Whether an editor has any project inside this folder open.</summary>
+    public static bool IsAnyOpenIn(string folder)
+    {
+        var prefix = Path.TrimEndingDirectorySeparator(AppPaths.Normalize(folder)) + Path.DirectorySeparatorChar;
+        return Snapshot().Any(p => p.Projects.Any(project => project.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)));
+    }
+
     // Processes the editor starts for its own use, which go when it goes. Anything else it started,
     // like an IDE opened from inside Unreal, is a child process too but is deliberately left running.
     private static readonly HashSet<string> EditorHelpers = new(StringComparer.OrdinalIgnoreCase)
     {
         "ShaderCompileWorker.exe", "LiveCodingConsole.exe", "InterchangeWorker.exe", "UnrealBuildTool.exe",
         "CrashReportClient.exe", "CrashReportClientEditor.exe", "UnrealCEFSubProcess.exe", "EpicWebHelper.exe",
-        // Standalone game and commandlet instances launched from the editor.
-        "UnrealEditor.exe", "UnrealEditor-Cmd.exe", "UE4Editor.exe", "UE4Editor-Cmd.exe",
     };
+
+    // An editor exe started by the editor is a standalone game or a commandlet.
+    private static bool IsEditorHelper(string exe) => EditorHelpers.Contains(exe) || EditorExe().IsMatch(exe);
 
     /// <summary>
     /// Ends the given editor processes and the Unreal helper processes they started (shader compile
@@ -151,7 +163,7 @@ internal static class EditorProcesses
             foreach (var (pid, _, exe) in processes.Where(p => p.Parent == parent && p.Pid != parent))
             {
                 // Parent IDs can be stale (Windows reuses process IDs), so a real child must have started after its parent.
-                if (!EditorHelpers.Contains(exe) || parentStarted is null || !(StartTime(pid) >= parentStarted))
+                if (!IsEditorHelper(exe) || parentStarted is null || !(StartTime(pid) >= parentStarted))
                     continue;
                 result.Add(pid);
                 queue.Enqueue(pid);
@@ -222,6 +234,13 @@ internal static class EditorProcesses
         }, IntPtr.Zero);
         return result;
     }
+
+    /// <summary>False if the command line turns the editor exe into a game, a server or a commandlet.</summary>
+    internal static bool IsEditorSession(string commandLine) =>
+        !SplitCommandLine(commandLine).Skip(1).Any(arg =>
+            arg.Equals("-game", StringComparison.OrdinalIgnoreCase) ||
+            arg.Equals("-server", StringComparison.OrdinalIgnoreCase) ||
+            arg.StartsWith("-run=", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Pulls the .uproject path(s) out of an editor command line, as full paths. They come in several

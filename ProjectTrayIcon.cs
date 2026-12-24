@@ -12,11 +12,13 @@ internal sealed class ProjectTrayIcon : IDisposable
     private const int ExistsRecheckMs = 3000;
     private const int HungScansBeforeRed = 2;
     private const int RepeatNotificationMs = 8000;
+    private const int SlowPullMs = 2000;
+    private const int MenuUpdateMs = 1000;
 
     private readonly TrayContext _context;
     private readonly NotifyIcon _notifyIcon;
     private readonly ContextMenuStrip _menu;
-    private readonly ToolStripMenuItem _focusItem, _launchItem, _endItem, _openSlnItem, _generateItem;
+    private readonly ToolStripMenuItem _focusItem, _launchItem, _endItem, _pullItem, _folderItem, _openSlnItem, _generateItem, _settingsItem, _removeItem;
     private readonly Font _boldFont, _regularFont;
     private Icon? _icon;
     private Icon? _balloonIcon; // Kept alive while its notification may still be showing.
@@ -26,7 +28,8 @@ internal sealed class ProjectTrayIcon : IDisposable
     private long _lastBalloonTick;
     private long _lastLaunchTick = long.MinValue / 2; // Far in the past, without underflowing the age check.
     private long _lastExistsCheckTick;
-    private bool _missing, _generating;
+    private long _lastMenuUpdateTick = long.MinValue / 2;
+    private bool _missing, _generating, _disposed;
     private EditorProcess? _editor;
     private EditorState? _shownState;
     private int? _openedPid; // Editor process seen with its main window up; once that window goes, it's closing.
@@ -43,21 +46,31 @@ internal sealed class ProjectTrayIcon : IDisposable
         _focusItem = new ToolStripMenuItem("Focus editor", null, (_, _) => FocusOrLaunch()) { Font = _boldFont };
         _launchItem = new ToolStripMenuItem("Launch", null, (_, _) => Launch(null));
         _endItem = new ToolStripMenuItem("End editor process…", null, (_, _) => EndEditor());
+        _pullItem = new ToolStripMenuItem("Pull latest", null, async (_, _) => await PullLatest());
+        _folderItem = new ToolStripMenuItem("Open project folder", null, (_, _) => OpenFolder());
         _openSlnItem = new ToolStripMenuItem("Open solution", null, (_, _) => OpenSolution());
         _generateItem = new ToolStripMenuItem("Generate Visual Studio project files", null, async (_, _) => await GenerateProjectFiles());
+        _settingsItem = new ToolStripMenuItem("Open in Settings…", null, (_, _) => _context.ShowSettings(Id));
+        _removeItem = new ToolStripMenuItem("Remove from tray", null, (_, _) => _context.HideProject(Id));
 
         _menu.Items.Add(_focusItem);
         _menu.Items.Add(_launchItem);
         _menu.Items.Add("Launch with -log", null, (_, _) => Launch("-log"));
         _menu.Items.Add(_endItem);
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("Open project folder", null, (_, _) => OpenFolder());
+        _menu.Items.Add(_pullItem);
+        _menu.Items.Add(_folderItem);
         _menu.Items.Add(_openSlnItem);
         _menu.Items.Add(_generateItem);
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("Open in Settings…", null, (_, _) => _context.ShowSettings(Id));
-        _menu.Items.Add("Remove from tray", null, (_, _) => _context.HideProject(Id));
-        _menu.Opening += (_, _) => OnMenuOpening();
+        _menu.Items.Add(_settingsItem);
+        _menu.Items.Add(_removeItem);
+        _menu.Opening += (_, _) =>
+        {
+            // Already done if it was opened with the mouse.
+            if (Environment.TickCount64 - _lastMenuUpdateTick > MenuUpdateMs)
+                OnMenuOpening();
+        };
 
         // Constructed hidden: TrayContext decides when to show it so tray order matches config order.
         _notifyIcon = new NotifyIcon { ContextMenuStrip = _menu };
@@ -65,6 +78,17 @@ internal sealed class ProjectTrayIcon : IDisposable
         if (entry.TrayId is uint trayId)
             NotifyIconInternals.TrySetId(_notifyIcon, trayId);
         _notifyIcon.MouseClick += OnMouseClick;
+        _notifyIcon.MouseDown += (_, e) =>
+        {
+            // The menu is positioned by its size before Opening is raised. Updating the items only then
+            // would leave it covering the taskbar or floating above it whenever their number changes.
+            if (e.Button == MouseButtons.Right)
+            {
+                OnMenuOpening();
+                _lastMenuUpdateTick = Environment.TickCount64;
+                _menu.PerformLayout();
+            }
+        };
         _notifyIcon.MouseMove += (_, _) => RefreshStateThrottled();
         _notifyIcon.BalloonTipClicked += (_, _) => OnBalloonClicked();
         _notifyIcon.BalloonTipClosed += (_, _) => _balloonClickPath = null;
@@ -126,7 +150,8 @@ internal sealed class ProjectTrayIcon : IDisposable
     /// </summary>
     public void ShowBalloon(string title, string text, ToolTipIcon icon, string? clickOpens = null)
     {
-        if (icon == ToolTipIcon.Info && !_context.Config.ShowNotifications)
+        // A background task can outlive the icon if its project is taken out of the tray meanwhile.
+        if (_disposed || (icon == ToolTipIcon.Info && !_context.Config.ShowNotifications))
             return;
 
         // Windows queues tray notifications and shows them one after another, so repeated clicks
@@ -241,6 +266,12 @@ internal sealed class ProjectTrayIcon : IDisposable
             return;
         }
 
+        if (GitRepository.FindRoot(Entry) is { } root && GitRepository.IsPulling(root))
+        {
+            ShowBalloon($"{name} is being updated", "Wait for the update to finish, or cancel it from the menu.", ToolTipIcon.Warning);
+            return;
+        }
+
         _lastLaunchTick = Environment.TickCount64;
         var result = ProjectLauncher.Launch(Entry, additionalArgs);
         if (result.Success)
@@ -258,15 +289,67 @@ internal sealed class ProjectTrayIcon : IDisposable
         _launchItem.Text = running ? "Launch another instance" : "Launch";
         _launchItem.Font = running ? _regularFont : _boldFont;
 
-        var solution = ProjectTools.FindSolution(Entry);
-        _openSlnItem.Enabled = solution is not null;
-        _openSlnItem.Text = solution is null ? "Open solution (not generated yet)" : $"Open {Path.GetFileName(solution)}";
+        var root = GitRepository.FindRoot(Entry);
+        _pullItem.Visible = root is not null && GitRepository.HasRemote(root);
+        if (root is not null)
+        {
+            var pulling = GitRepository.IsPulling(root);
+            var editorOpen = EditorProcesses.IsAnyOpenIn(root);
+            // Say which repository when the project is only part of it, since all of it gets updated.
+            var label = string.Equals(root, Entry.ProjectDir, StringComparison.OrdinalIgnoreCase)
+                ? "Pull latest"
+                : $"Pull latest for {Path.GetFileName(root)}";
+            if (GitRepository.CurrentBranch(root) is { } branch)
+                label += $" ({branch})";
+            label = label.Replace("&", "&&");
+            var canCancel = GitRepository.CanCancel(root);
+            _pullItem.Enabled = pulling ? canCancel : !editorOpen && !_missing;
+            _pullItem.Text = canCancel ? "Cancel pull" : pulling ? "Pulling latest…" : editorOpen ? $"{label} – editor must be closed" : label;
+        }
+
+        var code = CodeEditor.Find(Entry);
+        _openSlnItem.Enabled = code is not null;
+        _openSlnItem.Text = code is null ? "Open solution (not generated yet)" : $"Open {Path.GetFileName(code.Path)}";
+
+        // Set each time, since the theme, the display scale and the project's IDE can all change.
+        _menu.ImageScalingSize = MenuIcons.Size;
+        _launchItem.Image = MenuIcons.ForApp(EngineResolver.Resolve(Entry.Path).EditorPath);
+        _endItem.Image = MenuIcons.End;
+        _pullItem.Image = MenuIcons.Pull;
+        _folderItem.Image = MenuIcons.Folder;
+        _openSlnItem.Image = MenuIcons.ForApp(code?.App);
+        _settingsItem.Image = MenuIcons.Settings;
+        _removeItem.Image = MenuIcons.Remove;
 
         var hasSource = ProjectTools.HasCppSource(Entry);
         _generateItem.Enabled = hasSource && !_generating && !_missing;
         _generateItem.Text = _generating ? "Generating project files…"
             : hasSource ? "Generate Visual Studio project files"
             : "Generate Visual Studio project files (no C++ source)";
+    }
+
+    private async Task PullLatest()
+    {
+        if (GitRepository.FindRoot(Entry) is not { } root)
+            return;
+        if (GitRepository.IsPulling(root))
+        {
+            GitRepository.Cancel(root);
+            return;
+        }
+        var name = Entry.EffectiveName;
+        var branch = GitRepository.CurrentBranch(root) is { } current ? $"Branch: {current}" : Path.GetFileName(root);
+        var pull = GitRepository.PullAsync(Entry, root);
+        // Windows shows notifications one after another, so announcing a quick pull would only hold up its result.
+        if (await Task.WhenAny(pull, Task.Delay(SlowPullMs)) != pull)
+            ShowBalloon($"Pulling latest for {name}…", branch, ToolTipIcon.Info);
+        var result = await pull;
+        if (result is null)
+            ShowBalloon($"Pull cancelled for {name}", "Nothing was changed.", ToolTipIcon.Info);
+        else if (result.Success)
+            ShowBalloon($"{name} is up to date", result.Message, ToolTipIcon.Info);
+        else
+            ShowBalloon($"Couldn't update {name}", result.Message, ToolTipIcon.Error, result.LogPath);
     }
 
     private void OpenFolder()
@@ -277,10 +360,10 @@ internal sealed class ProjectTrayIcon : IDisposable
 
     private void OpenSolution()
     {
-        if (ProjectTools.FindSolution(Entry) is not { } solution)
+        if (CodeEditor.Find(Entry) is not { } code)
             ShowBalloon("No solution found", "Generate Visual Studio project files first.", ToolTipIcon.Warning);
-        else if (!Shell.Open(solution))
-            ShowBalloon("Couldn't open the solution", solution, ToolTipIcon.Error);
+        else if (!code.Open())
+            ShowBalloon("Couldn't open the solution", code.Path, ToolTipIcon.Error);
     }
 
     private async Task GenerateProjectFiles()
@@ -361,6 +444,7 @@ internal sealed class ProjectTrayIcon : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
         _menu.Dispose();

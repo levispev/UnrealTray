@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace UnrealTray.Util;
 
@@ -19,6 +21,39 @@ internal static class Shell
             return false;
         }
     }
+
+    /// <summary>Opens a file with a specific program.</summary>
+    public static bool OpenWith(string exe, string file)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(exe, [file]) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(file) })?.Dispose();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Could not open {file} with {exe}: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>The program Windows opens this type of file with, or null if there isn't one.</summary>
+    public static string? DefaultApp(string file)
+    {
+        var exe = new StringBuilder(1024);
+        var length = exe.Capacity;
+        return AssocQueryString(0, ASSOCSTR_EXECUTABLE, Path.GetExtension(file), null, exe, ref length) == 0 &&
+               exe.ToString() is var path && File.Exists(path) &&
+               // What Windows gives for a file type nothing is registered for: the "Pick an app" window.
+               !Path.GetFileName(path).Equals("OpenWith.exe", StringComparison.OrdinalIgnoreCase)
+            ? path
+            : null;
+    }
+
+    private const int ASSOCSTR_EXECUTABLE = 2;
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, EntryPoint = "AssocQueryStringW")]
+    private static extern int AssocQueryString(int flags, int what, string extension, string? verb, StringBuilder result, ref int length);
 
     public static void OpenTaskbarSettings() => Open("ms-settings:taskbar");
 

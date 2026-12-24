@@ -42,7 +42,12 @@ internal sealed class TrayContext : ApplicationContext
         // Manager icon first, so it always gets the same icon ID (Windows remembers show/hide per ID).
         _appIcon = IconFactory.LoadAppIcon(IconFactory.TrayIconSize);
         _managerMenu = new ContextMenuStrip();
-        _managerMenu.Items.Add("Settings…", null, (_, _) => ShowSettings());
+        var settingsItem = _managerMenu.Items.Add("Settings…", null, (_, _) => ShowSettings());
+        _managerMenu.Opening += (_, _) =>
+        {
+            _managerMenu.ImageScalingSize = MenuIcons.Size;
+            settingsItem.Image = MenuIcons.Settings;
+        };
         _managerMenu.Items.Add("Reload config", null, (_, _) => ReloadConfig());
         _managerMenu.Items.Add(new ToolStripSeparator());
         _managerMenu.Items.Add("Exit", null, (_, _) => ExitThread());

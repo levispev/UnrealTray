@@ -1,0 +1,66 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Check that the tag matches the project version
+        if: github.ref_type == 'tag'
+        run: |
+          $version = dotnet msbuild UnrealTray.csproj -getProperty:Version
+          if ($version -ne $env:GITHUB_REF_NAME) { throw "Tag is $env:GITHUB_REF_NAME but the project version is $version" }
+
+      - name: Test
+        run: dotnet run --project tests/UnrealTray.Tests
+
+      - name: Publish
+        run: dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish
+
+      - name: Zip
+        run: Compress-Archive publish/UnrealTray.exe UnrealTray.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: UnrealTray
+          path: UnrealTray.zip
+          if-no-files-found: error
+
+  # Pushing a version tag drafts a release, to be checked and published by hand.
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: UnrealTray
+
+      # Lets anyone confirm the zip was built here, with: gh attestation verify
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: UnrealTray.zip
+
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" UnrealTray.zip --draft --verify-tag --title "UnrealTray $GITHUB_REF_NAME" --generate-notes

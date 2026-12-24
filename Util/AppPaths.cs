@@ -2,7 +2,8 @@ namespace UnrealTray.Util;
 
 internal static class AppPaths
 {
-    public static string DataDir { get; } =
+    /// <summary>Settable so tests can keep out of the real one.</summary>
+    public static string DataDir { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "UnrealTray");
 
     public static string ConfigFile => Path.Combine(DataDir, "config.json");
